@@ -18,6 +18,17 @@ FEATURES = [
 WEIGHTS = np.array([1.2, 1.5, 1.0, 0.8, 1.1, 1.4])
 
 
+def repair_mojibake(text):
+    """Repair track or artist names incorrectly decoded from Mac Roman."""
+    if not isinstance(text, str) or "√" not in text:
+        return text
+
+    try:
+        return text.encode("mac_roman").decode("utf-8")
+    except (UnicodeEncodeError, UnicodeDecodeError):
+        return text
+
+
 def resolve_data_path(filename: str) -> str:
     """Locate a dataset file in common project directory structures."""
     script_dir = Path(__file__).resolve().parent
@@ -62,6 +73,10 @@ class ModelEvaluator:
                 + ", ".join(sorted(missing_columns))
             )
 
+        # Repair names before deduplicating, matching recommender.py
+        for column in ("Track Name", "Artist Name"):
+            self.df[column] = self.df[column].apply(repair_mojibake)
+
         # Match the track deduplication used by recommender.py
         self.df = self.df.drop_duplicates(
             subset=["Track Name", "Artist Name"]
@@ -76,31 +91,42 @@ class ModelEvaluator:
         scaler = StandardScaler()
         self.unweighted_matrix = scaler.fit_transform(feature_data)
 
-        # Compare the unweighted baseline with the recommender's weighted model
+        # Compare the unweighted baseline with the weighted model
         self.weighted_matrix = self.unweighted_matrix * WEIGHTS
 
         print(f"Tracks available for evaluation: {len(self.df)}")
+        print(
+            "Tracks with known Class labels: "
+            f"{self.df['Class'].notna().sum()}"
+        )
         print("Evaluation data prepared.\n")
 
     def _precision_at_k(self, matrix, query_indices, k: int) -> float:
-        """Calculate mean Precision@K for a set of query tracks."""
-        effective_k = min(k, len(self.df) - 1)
-        if effective_k < 1:
-            raise ValueError("At least two tracks are required for evaluation.")
-
+        """Calculate class consistency using only tracks with known labels."""
         labels = self.df["Class"].to_numpy()
+        labeled_mask = pd.notna(labels)
+        labeled_indices = np.flatnonzero(labeled_mask)
+        effective_k = min(k, len(labeled_indices) - 1)
+
+        if effective_k < 1:
+            raise ValueError(
+                "At least two tracks with known Class labels are required."
+            )
+
         tracks = self.df["Track Name"].fillna("").astype(str).to_numpy()
         artists = self.df["Artist Name"].fillna("").astype(str).to_numpy()
-
         precision_scores = []
 
         for query_index in query_indices:
+            if not labeled_mask[query_index]:
+                continue
+
             similarities = cosine_similarity(
                 matrix[query_index].reshape(1, -1),
                 matrix,
             )[0]
-
             ranked_indices = similarities.argsort()[::-1]
+
             query_signature = (
                 tracks[query_index].casefold(),
                 artists[query_index].casefold(),
@@ -110,7 +136,10 @@ class ModelEvaluator:
             seen_tracks = set()
 
             for candidate_index in ranked_indices:
-                if candidate_index == query_index:
+                if (
+                    candidate_index == query_index
+                    or not labeled_mask[candidate_index]
+                ):
                     continue
 
                 signature = (
@@ -131,13 +160,47 @@ class ModelEvaluator:
             hits = sum(
                 1
                 for candidate_index in top_k
-                if pd.notna(labels[candidate_index])
-                and labels[candidate_index] == target_class
+                if labels[candidate_index] == target_class
             )
-
             precision_scores.append(hits / effective_k)
 
+        if not precision_scores:
+            raise ValueError("No labeled query tracks were provided.")
+
         return float(np.mean(precision_scores))
+
+    def _random_baseline_precision_at_k(self, query_indices) -> float:
+        """Calculate expected class consistency for random labeled candidates."""
+        labels = self.df["Class"].to_numpy()
+        labeled_mask = pd.notna(labels)
+        labeled_indices = np.flatnonzero(labeled_mask)
+        candidate_pool_size = len(labeled_indices) - 1
+
+        if candidate_pool_size < 1:
+            raise ValueError(
+                "At least two tracks with known Class labels are required."
+            )
+
+        class_counts = self.df.loc[
+            labeled_indices, "Class"
+        ].value_counts()
+
+        query_scores = []
+
+        for query_index in query_indices:
+            if not labeled_mask[query_index]:
+                continue
+
+            target_class = labels[query_index]
+            same_class_candidates = int(class_counts.get(target_class, 0)) - 1
+            query_scores.append(
+                same_class_candidates / candidate_pool_size
+            )
+
+        if not query_scores:
+            raise ValueError("No labeled query tracks were provided.")
+
+        return float(np.mean(query_scores))
 
     def evaluate_precision_at_k(
         self,
@@ -145,7 +208,7 @@ class ModelEvaluator:
         k: int = 5,
         random_state: int = 42,
     ):
-        """Compare genre/class consistency for weighted and unweighted features."""
+        """Compare random, unweighted, weighted, and feature-ablation results."""
         if sample_size < 1:
             raise ValueError("sample_size must be at least 1.")
         if k < 1:
@@ -168,52 +231,104 @@ class ModelEvaluator:
             replace=False,
         )
 
+        labeled_count = len(valid_query_indices)
+        effective_k = min(k, labeled_count - 1)
+
         print(
-            f"Evaluating {sample_count} query tracks "
-            f"with Precision@{k}..."
+            f"Evaluating {sample_count} labeled query tracks "
+            f"with K={effective_k} labeled candidates..."
         )
 
-        baseline_score = self._precision_at_k(
+        random_score = self._random_baseline_precision_at_k(query_indices)
+
+        unweighted_score = self._precision_at_k(
             self.unweighted_matrix,
             query_indices,
             k,
         )
+
         weighted_score = self._precision_at_k(
             self.weighted_matrix,
             query_indices,
             k,
         )
 
-        baseline_percent = baseline_score * 100
+        # Remove one standardized feature at a time and evaluate the remaining
+        # features using the same queries and labeled candidate tracks.
+        ablation_scores = {}
+
+        for feature_index, feature_name in enumerate(FEATURES):
+            reduced_matrix = np.delete(
+                self.unweighted_matrix,
+                feature_index,
+                axis=1,
+            )
+            ablation_scores[feature_name] = self._precision_at_k(
+                reduced_matrix,
+                query_indices,
+                k,
+            )
+
+        random_percent = random_score * 100
+        unweighted_percent = unweighted_score * 100
         weighted_percent = weighted_score * 100
-        difference = weighted_percent - baseline_percent
+        weighted_difference = weighted_percent - unweighted_percent
 
         print("\nEXPERIMENTAL RESULTS")
         print("----------------------------------------")
         print(f"Evaluated query tracks: {sample_count}")
-        print(f"K: {min(k, len(self.df) - 1)}")
+        print(f"Labeled candidate tracks: {labeled_count}")
+        print(f"K among labeled candidates: {effective_k}")
         print(
-            "Unweighted baseline class consistency "
-            f"(Precision@K): {baseline_percent:.2f}%"
+            "Theoretical random baseline class consistency "
+            f"(Precision@K): {random_percent:.2f}%"
+        )
+        print(
+            "Unweighted model class consistency "
+            f"(Precision@K): {unweighted_percent:.2f}%"
         )
         print(
             "Weighted model class consistency "
             f"(Precision@K): {weighted_percent:.2f}%"
         )
         print(
-            f"Difference: {difference:+.2f} percentage points"
+            "Unweighted improvement over random baseline: "
+            f"{unweighted_percent - random_percent:+.2f} percentage points"
         )
+        print(
+            "Weighted improvement over random baseline: "
+            f"{weighted_percent - random_percent:+.2f} percentage points"
+        )
+        print(
+            "Weighted vs. unweighted difference: "
+            f"{weighted_difference:+.2f} percentage points"
+        )
+
+        print("\nFEATURE ABLATION")
+        print("----------------------------------------")
+        print(f"Full unweighted model: {unweighted_percent:.2f}%")
+
+        for feature_name, score in ablation_scores.items():
+            score_percent = score * 100
+            difference = score_percent - unweighted_percent
+            print(
+                f"Without {feature_name}: {score_percent:.2f}% "
+                f"({difference:+.2f} percentage points)"
+            )
+
         print("----------------------------------------")
 
         return {
             "sample_size": sample_count,
-            "k": min(k, len(self.df) - 1),
-            "unweighted_precision_at_k": baseline_score,
+            "k": effective_k,
+            "random_baseline_precision_at_k": random_score,
+            "unweighted_precision_at_k": unweighted_score,
             "weighted_precision_at_k": weighted_score,
-            "difference_percentage_points": difference,
+            "weighted_difference_percentage_points": weighted_difference,
+            "feature_ablation_precision_at_k": ablation_scores,
         }
 
 
 if __name__ == "__main__":
     evaluator = ModelEvaluator()
-    evaluator.evaluate_precision_at_k(sample_size=300, k=5)
+    evaluator.evaluate_precision_at_k(sample_size=16109, k=5)

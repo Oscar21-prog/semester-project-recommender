@@ -1,5 +1,6 @@
 import difflib
 from pathlib import Path
+
 import pandas as pd
 from sklearn.metrics.pairwise import cosine_similarity
 from sklearn.preprocessing import StandardScaler
@@ -20,10 +21,23 @@ def resolve_data_path(filename: str) -> str:
         Path.cwd() / filename,
         Path.cwd() / "src" / "data" / filename,
     ]
+
     for candidate in candidates:
         if candidate.is_file():
             return str(candidate)
+
     return filename
+
+
+def repair_mojibake(text):
+    """Repair track or artist names incorrectly decoded from Mac Roman."""
+    if not isinstance(text, str) or "√" not in text:
+        return text
+
+    try:
+        return text.encode("mac_roman").decode("utf-8")
+    except (UnicodeEncodeError, UnicodeDecodeError):
+        return text
 
 
 class MusicRecommender:
@@ -54,6 +68,10 @@ class MusicRecommender:
                 "The following columns are missing from the CSV files: "
                 + ", ".join(sorted(missing))
             )
+
+        # Repair names before deduplicating and building search keys
+        for column in ("Track Name", "Artist Name"):
+            self.df[column] = self.df[column].apply(repair_mojibake)
 
         # Deduplicate identical song entries across both splits
         self.df = self.df.drop_duplicates(
@@ -90,31 +108,10 @@ class MusicRecommender:
 
         # Standardize features (mean=0, variance=1)
         self.scaler = StandardScaler()
-        feature_matrix = self.scaler.fit_transform(feature_data)
-
-        # FEATURE WEIGHTING: Apply selected design weights to standardized features
-        # Energy and tempo receive larger weights as an experimental design choice.
-        self.feature_weights = {
-            "danceability": 1.2,
-            "energy": 1.5,          # High weight: intensity matters
-            "acousticness": 1.0,
-            "instrumentalness": 0.8,
-            "valence": 1.1,         # Mood influence
-            "tempo": 1.4            # High weight: BPM alignment matters
-        }
-
-        # Apply weights across feature columns
-        for idx, feature in enumerate(self.features):
-            weight = self.feature_weights.get(feature, 1.0)
-            feature_matrix[:, idx] *= weight
-
-        self.feature_matrix = feature_matrix
+        self.feature_matrix = self.scaler.fit_transform(feature_data)
 
         print(f"📦 Total unique tracks indexed: {len(self.df)}")
-        print(
-            "✅ Recommendation engine initialized and ready "
-            "(with custom feature weighting)!\n"
-        )
+        print("✅ Recommendation engine initialized and ready!\n")
 
     def _most_popular_index(self, indexes):
         """Select the highest-popularity track index among multiple candidates."""
@@ -127,7 +124,7 @@ class MusicRecommender:
         return popularity.idxmax()
 
     def _find_song_index(self, song_name: str):
-        """Resolve track queries using exact, partial substring, and fuzzy matching."""
+        """Resolve track queries using exact, partial, and fuzzy matching."""
         query = " ".join(song_name.casefold().split())
 
         if len(query) < 2:
@@ -149,6 +146,7 @@ class MusicRecommender:
 
             print(f"\nMultiple tracks match '{song_name}':")
             display_limit = min(len(partial), 10)
+
             for option_number, track_index in enumerate(
                 partial[:display_limit], start=1
             ):
@@ -176,7 +174,12 @@ class MusicRecommender:
 
         # 3. Fuzzy matching with keyword verification
         unique_keys = self.df["search_key"].drop_duplicates().tolist()
-        matches = difflib.get_close_matches(query, unique_keys, n=1, cutoff=0.80)
+        matches = difflib.get_close_matches(
+            query,
+            unique_keys,
+            n=1,
+            cutoff=0.80,
+        )
 
         if not matches:
             return None, None
@@ -188,11 +191,13 @@ class MusicRecommender:
         if query_words and not query_words.intersection(candidate_words):
             return None, None
 
-        indexes = self.df.index[self.df["search_key"] == candidate].tolist()
+        indexes = self.df.index[
+            self.df["search_key"] == candidate
+        ].tolist()
         return self._most_popular_index(indexes), "approximate match"
 
     def _show_title_suggestions(self, song_name: str, limit: int = 3):
-        """Print the closest catalogue titles when a query is not found."""
+        """Print close catalogue titles when a query is not found."""
         query = " ".join(song_name.casefold().split())
         if len(query) < 2:
             return
@@ -209,6 +214,7 @@ class MusicRecommender:
             return
 
         print("Closest title matches in the catalogue:")
+
         for suggestion_key in suggestion_keys:
             indexes = self.df.index[
                 self.df["search_key"] == suggestion_key
@@ -218,14 +224,18 @@ class MusicRecommender:
             print(f"  - {row['Track Name']} — {row['Artist Name']}")
 
     def search_artist(self, artist_name: str, limit: int = 15):
-        """List catalog tracks belonging to a given artist query."""
+        """List catalogue tracks belonging to an artist query."""
         query = " ".join(artist_name.casefold().split())
         if not query:
             print("Please provide a valid artist name.")
             return
 
         matches = self.df[
-            self.df["artist_key"].str.contains(query, regex=False, na=False)
+            self.df["artist_key"].str.contains(
+                query,
+                regex=False,
+                na=False,
+            )
         ]
 
         if matches.empty:
@@ -234,18 +244,25 @@ class MusicRecommender:
 
         if "Popularity" in matches.columns:
             matches = matches.assign(
-                _pop=pd.to_numeric(matches["Popularity"], errors="coerce").fillna(-1)
+                _pop=pd.to_numeric(
+                    matches["Popularity"],
+                    errors="coerce",
+                ).fillna(-1)
             ).sort_values("_pop", ascending=False)
 
         print(f"\n🎤 Available tracks for '{artist_name}':")
+
         for _, row in matches.head(limit).iterrows():
-            print(f"  - {row['Track Name']} (Popularity: {row['Popularity']})")
+            print(
+                f"  - {row['Track Name']} "
+                f"(Popularity: {row['Popularity']})"
+            )
 
         if len(matches) > limit:
             print(f"  ... and {len(matches) - limit} additional tracks.")
 
     def recommend(self, song_name: str, top_n: int = 5):
-        """Compute cosine similarity on demand and return top recommendations."""
+        """Compute cosine similarity on demand and return recommendations."""
         index, match_type = self._find_song_index(song_name)
 
         if index is None:
@@ -260,12 +277,13 @@ class MusicRecommender:
             f"by {selected['Artist Name']}"
         )
         print(f"   Match resolution: {match_type}")
-        print("🎧 Recommendations based on weighted acoustic similarity:")
+        print("🎧 Recommendations based on acoustic feature similarity:")
 
-        # Compute cosine similarity on-the-fly against the weighted feature matrix
+        # Compute cosine similarity against the standardized feature matrix
         target_vector = self.feature_matrix[index].reshape(1, -1)
         similarity_scores = cosine_similarity(
-            target_vector, self.feature_matrix
+            target_vector,
+            self.feature_matrix,
         )[0]
 
         # Rank all indices in descending order of similarity
@@ -286,12 +304,13 @@ class MusicRecommender:
 
             if signature in seen_signatures:
                 continue
-            seen_signatures.add(signature)
 
+            seen_signatures.add(signature)
             score = similarity_scores[candidate_idx]
 
             print(
-                f"  {delivered + 1}. {row['Track Name']} — {row['Artist Name']} "
+                f"  {delivered + 1}. {row['Track Name']} — "
+                f"{row['Artist Name']} "
                 f"| cosine similarity: {score:.3f}"
             )
 
