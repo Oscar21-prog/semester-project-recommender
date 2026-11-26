@@ -191,7 +191,7 @@ class MusicRecommender:
         indexes = self.df.index[self.df["search_key"] == candidate].tolist()
         return self._most_popular_index(indexes), "approximate match"
 
-    def _show_title_suggestions(self, song_name: str, limit: int = 5):
+    def _show_title_suggestions(self, song_name: str, limit: int = 3):
         """Print the closest catalogue titles when a query is not found."""
         query = " ".join(song_name.casefold().split())
         if len(query) < 2:
@@ -202,7 +202,7 @@ class MusicRecommender:
             query,
             unique_keys,
             n=limit,
-            cutoff=0.45,
+            cutoff=0.90,
         )
 
         if not suggestion_keys:
